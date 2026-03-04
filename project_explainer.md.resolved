@@ -1,0 +1,384 @@
+# Rural Health Screener — How It's Built
+
+A complete technical explainer of every key technology used in this project.
+
+---
+
+## What the Project Does (Quick Recap)
+
+A Telegram bot for rural community health workers (CHWs) in India. The CHW sends a patient photo + voice note → the bot returns an AI diagnosis with urgency level + a PDF referral report. All stored in a database for patient history tracking.
+
+---
+
+## Overall Architecture
+
+```
+CHW's Telegram App
+       │
+       ▼
+python-telegram-bot  ◄── receives photos, voice, text, commands
+       │
+       ▼
+   Bot Handlers      ◄── routes inputs, stores pending state
+       │
+       ▼
+  LangGraph Agent    ◄── orchestrates the pipeline (7 steps)
+   ┌────────────────────────────────────────────┐
+   │ 1. input_router   → validates inputs        │
+   │ 2. image_analyzer → Groq vision (Llama 4)  │
+   │ 3. symptom_synthesizer → Groq text          │
+   │ 4. history_contextualizer → MongoDB lookup  │
+   │ 5. diagnosis_agent → Groq text (main LLM)  │
+   │ 6. urgency_classifier → escalation logic    │
+   │ 7. report_trigger → save to MongoDB + PDF   │
+   └────────────────────────────────────────────┘
+       │
+       ▼
+  Groq API ──── Llama 4 Scout (vision) + Llama 3.3 70B (text)
+  Whisper  ──── local speech-to-text
+  MongoDB  ──── patient + visit storage
+  fpdf2    ──── PDF report generation
+```
+
+---
+
+## Technology Deep Dives
+
+---
+
+### 1. python-telegram-bot
+
+**What it is:** A Python library that connects your code to Telegram's Bot API.
+
+**Why used:** The CHW already has Telegram on their phone. No new app needed.
+
+**How it works:**
+- You create a "bot" on Telegram (via @BotFather) and get a token
+- The library polls Telegram's servers every ~10 seconds asking "any new messages?"
+- When a message arrives, it dispatches it to the right **handler** function based on message type
+
+**Handler types used in this project:**
+| Handler | Triggered by |
+|---|---|
+| `CommandHandler("start")` | CHW types `/start` |
+| `CommandHandler("followup")` | CHW types `/followup CHW1234-P001` |
+| `ConversationHandler` | Multi-step `/newpatient` registration |
+| `MessageHandler(filters.PHOTO)` | CHW sends a photo |
+| `MessageHandler(filters.VOICE)` | CHW sends a Telegram voice note |
+| `MessageHandler(filters.AUDIO)` | CHW sends an MP3/audio file |
+| `MessageHandler(filters.TEXT)` | CHW types a description |
+
+**Key concept — pending_inputs:**
+Since a CHW might send a photo first, then voice separately, the bot holds everything in a temporary in-memory dictionary:
+```python
+pending_inputs[chat_id] = {
+    "patient_id": "CHW1234-P001",
+    "image_bytes": <bytes>,     # filled when photo arrives
+    "voice_text": "...",        # filled after transcription
+    "symptom_text": "...",      # filled when text arrives
+}
+```
+Once patient + at least one input is present → pipeline fires.
+
+---
+
+### 2. Whisper (Local Speech-to-Text)
+
+**What it is:** An open-source AI model by OpenAI that converts speech audio into text. Runs 100% locally — no internet needed, no API cost.
+
+**Why used:** CHWs often speak in Telugu, Hindi, or Tamil. Whisper supports 99 languages and runs on a laptop CPU.
+
+**How it works:**
+1. CHW sends voice note → Telegram downloads it as `.ogg` file
+2. `pydub` converts it to `.wav` (Whisper's preferred format)
+3. Whisper's [transcribe()](file:///c:/MLprojects/Rural_Health_Screener/pipeline/transcriber.py#84-114) processes the WAV and returns text + detected language
+4. Text is passed into the LangGraph pipeline
+
+**Models available:**
+| Model | Size | Speed | Accuracy |
+|---|---|---|---|
+| `tiny` | 39 MB | Fastest | Lower |
+| [base](file:///c:/MLprojects/Rural_Health_Screener/main.py#42-46) | 74 MB | Fast | Good (used here) |
+| `medium` | 769 MB | Slower | Better Indian languages |
+| `large` | 1.5 GB | Slowest | Best |
+
+> **Note on Indian languages:** Whisper sometimes outputs Telugu/Hindi audio in Urdu script (Arabic-looking characters). The underlying text content is correct — the LLM handles it fine. Larger models produce cleaner output.
+
+**pydub** is a helper library that converts audio formats (OGG → WAV). It wraps **ffmpeg** under the hood, which is why ffmpeg must be installed.
+
+---
+
+### 3. Groq + Llama Models
+
+**What Groq is:** A cloud API that runs large AI models at extremely fast speeds using custom hardware (LPU chips). Free tier is very generous — ~14,400 requests/day.
+
+**Why used instead of Gemini:** No rate-limit issues, faster responses, more reliable free tier.
+
+**Two models used in this project:**
+
+#### Llama 4 Scout — `meta-llama/llama-4-scout-17b-16e-instruct`
+- A **multimodal** model — it can "see" images
+- Used in [pipeline/vision.py](file:///c:/MLprojects/Rural_Health_Screener/pipeline/vision.py)
+- The image is converted to base64 and sent as a data URL inside the API message
+- Returns: visual findings, possible conditions, red flags, urgency, first aid
+
+#### Llama 3.3 70B — `llama-3.3-70b-versatile`
+- A **text-only** model (but very capable — 70 billion parameters)
+- Used for: symptom synthesis, diagnosis, translation, language detection
+- Returns structured JSON that the agent parses
+
+**How the Groq API call works:**
+```python
+from groq import Groq
+client = Groq(api_key="your_key")
+
+response = client.chat.completions.create(
+    model="llama-3.3-70b-versatile",
+    messages=[
+        {"role": "user", "content": "Your prompt here"}
+    ]
+)
+result = response.choices[0].message.content
+```
+It follows the OpenAI-compatible chat format — `messages` is a list of role/content pairs.
+
+For vision (image analysis), the content is a list:
+```python
+messages=[{
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "Analyze this image..."},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}
+    ]
+}]
+```
+
+---
+
+### 4. LangGraph — The Brain of the Pipeline
+
+**What it is:** A framework for building multi-step AI workflows as a **graph of nodes**. Each node is a Python function. Data flows between nodes through a shared **state dictionary**.
+
+**Why used:** The diagnosis pipeline has 7 distinct steps that need to run in sequence, share data, and handle errors independently. LangGraph makes this clean and debuggable.
+
+**Core concepts:**
+
+#### State
+A TypedDict that carries all data through the pipeline:
+```python
+class AgentState(TypedDict):
+    patient_id: str
+    image_bytes: bytes | None
+    voice_text: str | None
+    symptoms_summary: str | None
+    visual_analysis: dict | None
+    final_diagnosis: dict | None
+    language: str
+    error: str | None
+```
+
+#### Nodes
+Each node is an `async` function that receives state and returns updated state:
+```python
+async def symptom_synthesizer(state: AgentState) -> AgentState:
+    # call Groq, update state['symptoms_summary']
+    return state
+```
+
+#### Edges
+Define what runs after what:
+```python
+builder.add_edge("image_analyzer", "symptom_synthesizer")
+builder.add_edge("symptom_synthesizer", "history_contextualizer")
+# etc.
+```
+
+#### Conditional Edges
+Branch based on state values:
+```python
+# If image is present → go to image_analyzer
+# If no image → skip directly to symptom_synthesizer
+builder.add_conditional_edges("input_router", route_after_input, {...})
+```
+
+**The 7 nodes in this project:**
+
+| # | Node | What it does |
+|---|---|---|
+| 1 | [input_router](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#91-103) | Validates inputs exist |
+| 2 | [image_analyzer](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#109-120) | Calls Groq vision (Llama 4 Scout) on the photo |
+| 3 | [symptom_synthesizer](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#126-164) | Combines image findings + voice/text into one summary |
+| 4 | [history_contextualizer](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#170-193) | Fetches patient's previous visits from MongoDB |
+| 5 | [diagnosis_agent](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#199-296) | Main diagnosis call — full context → structured JSON |
+| 6 | [urgency_classifier](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#302-318) | Escalates urgency if red flags present |
+| 7 | [report_trigger](file:///c:/MLprojects/Rural_Health_Screener/pipeline/agent.py#324-354) | Saves visit to MongoDB, attaches visit object to state |
+
+The entire graph is **compiled once at startup** and reused for every patient — efficient.
+
+---
+
+### 5. MongoDB Atlas
+
+**What it is:** A cloud-hosted NoSQL database. Data is stored as JSON-like documents (called BSON).
+
+**Why used:** Patient records are naturally document-shaped — nested visits, flexible fields. MongoDB handles this better than SQL tables.
+
+**Free tier:** 512 MB storage, plenty for thousands of patients.
+
+**Two collections used:**
+
+#### `patients` collection
+```json
+{
+  "_id": "CHW1234-P001",
+  "name": "Lakshmi",
+  "age": 45,
+  "gender": "Female",
+  "village": "Nandyal",
+  "language": "te",
+  "chw_telegram_id": "123456789",
+  "visits": [
+    {
+      "visit_id": "uuid-...",
+      "date": "2026-03-04T...",
+      "diagnosis": "Contact dermatitis",
+      "urgency": "LOW",
+      "symptoms_text": "...",
+      "visual_findings": "...",
+      ...
+    }
+  ]
+}
+```
+
+Visits are **embedded inside the patient document** (not a separate collection) — makes fetching history fast (one query).
+
+**pymongo** is the Python driver used. Since the bot is async but pymongo is sync, all database calls are wrapped with `asyncio.to_thread()` to avoid blocking the event loop:
+```python
+result = await asyncio.to_thread(collection.find_one, {"_id": patient_id})
+```
+
+---
+
+### 6. fpdf2 — PDF Report Generation
+
+**What it is:** A Python library for creating PDF files from scratch — no templates, no Word, no intermediate format.
+
+**Why used:** Simple, lightweight, zero external dependencies. Creates printable referral letters the CHW can attach with the patient going to hospital.
+
+**How it works:**
+```python
+from fpdf import FPDF
+
+pdf = FPDF()
+pdf.add_page()
+pdf.set_font("Helvetica", "B", 14)
+pdf.cell(180, 10, "RURAL HEALTH SCREENING REPORT")
+pdf.output("report.pdf")
+```
+
+> **Important limitation:** Built-in fonts (Helvetica, Times) only support Latin-1 characters (English). Telugu/Hindi text in reports must be sanitised to ASCII — handled by the [_safe()](file:///c:/MLprojects/Rural_Health_Screener/pipeline/report.py#40-47) function in [report.py](file:///c:/MLprojects/Rural_Health_Screener/pipeline/report.py).
+
+---
+
+### 7. Pydantic — Data Validation
+
+**What it is:** A Python library for defining data models with automatic type checking.
+
+**Why used:** Ensures patient and visit data always has the right structure before saving to MongoDB.
+
+```python
+class Patient(BaseModel):
+    patient_id: str
+    name: str
+    age: int
+    gender: str
+    village: str
+    visits: list[Visit] = []
+```
+
+If bad data is passed in, Pydantic raises a clear error immediately — before it can corrupt the database.
+
+---
+
+## Data Flow — Full End-to-End Example
+
+```
+CHW sends photo of burn + voice note in Telugu
+    │
+    ├─ photo_handler stores image bytes
+    ├─ audio_handler downloads MP3
+    │       │
+    │       └─ Whisper transcribes: "రోగికి మూడు రోజులు..."
+    │               │
+    │               └─ language detected: "te" (Telugu)
+    │
+    └─ _is_ready() → True → run_diagnostic_pipeline()
+            │
+            ▼
+       LangGraph starts:
+       ┌─ image_analyzer → Llama 4 Scout sees burn image
+       │       findings: {urgency: HIGH, red_flags: ["blistering"]}
+       │
+       ├─ symptom_synthesizer → Llama 3.3 70B combines findings
+       │       "Patient presents with severe blistering burn on forearm..."
+       │
+       ├─ history_contextualizer → MongoDB: 0 prior visits
+       │
+       ├─ diagnosis_agent → Llama 3.3 70B full diagnosis
+       │       {probable_diagnosis: "2nd-3rd degree burn",
+       │        urgency_level: "HIGH", ...}
+       │
+       ├─ urgency_classifier → red flags + HIGH → escalate to EMERGENCY
+       │
+       └─ report_trigger → save visit to MongoDB
+            │
+            ▼
+       Response translated to Telugu (Llama 3.3 70B)
+            │
+            ▼
+       CHW receives Telugu diagnosis + auto PDF
+```
+
+---
+
+## Project File Structure
+
+```
+Rural_Health_Screener/
+├── main.py                  # Entry point — starts bot, registers handlers
+├── config.py                # Loads all env vars from .env
+├── .env                     # API keys (never committed to git)
+│
+├── bot/
+│   ├── commands.py          # /start, /newpatient, /followup, /report etc.
+│   └── handlers.py          # photo, voice, audio, text message handlers
+│
+├── pipeline/
+│   ├── agent.py             # LangGraph graph — all 7 nodes
+│   ├── vision.py            # Groq Llama 4 Scout image analysis
+│   ├── transcriber.py       # Whisper speech-to-text
+│   ├── translator.py        # Groq Llama 3.3 translation + detection
+│   └── report.py            # fpdf2 PDF generation
+│
+├── database/
+│   └── mongo.py             # All MongoDB CRUD operations
+│
+└── models/
+    └── schemas.py           # Pydantic models: Patient, Visit, DiagnosisResult
+```
+
+---
+
+## Key Design Decisions
+
+| Decision | Reason |
+|---|---|
+| Telegram (not a web app) | CHWs already use it, works on 2G, no app install |
+| Whisper runs locally | Free, private, works offline |
+| Groq instead of Gemini | No rate-limit crashes, faster (LPU hardware) |
+| LangGraph over plain functions | Clean separation of steps, easy to debug/extend |
+| MongoDB over SQL | Patient records are naturally nested documents |
+| Visits embedded in patient doc | Single query to get patient + all history |
+| `asyncio.to_thread()` for sync libs | Keeps the bot non-blocking (pymongo + Whisper are sync) |
+| PDF uses ASCII-safe text | fpdf2 built-in fonts don't support Unicode |
